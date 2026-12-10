@@ -729,6 +729,76 @@ def _is_dynamic_copy_call(call: ast.Call, aliases: dict[str, str]) -> bool:
     )
 
 
+# A filtering comprehension may only compare the key name with literals, so its
+# result is a subset of the environment and no value reaches other code.
+_KEY_FILTER_COMPARISONS = (ast.Eq, ast.NotEq, ast.In, ast.NotIn)
+_KEY_FILTER_METHODS = frozenset({"startswith", "endswith"})
+
+
+def _is_string_literal(node: ast.expr) -> bool:
+    """Return whether *node* is a string constant or a literal collection of them."""
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_string_literal(element) for element in node.elts)
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _is_key_filter(node: ast.expr, key: str) -> bool:
+    """Return whether a comprehension condition only tests the key name against literals."""
+    if isinstance(node, ast.BoolOp):
+        return all(_is_key_filter(value, key) for value in node.values)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _is_key_filter(node.operand, key)
+    if isinstance(node, ast.Compare):
+        operands = [node.left, *node.comparators]
+        return all(isinstance(op, _KEY_FILTER_COMPARISONS) for op in node.ops) and all(
+            (isinstance(operand, ast.Name) and operand.id == key) or _is_string_literal(operand)
+            for operand in operands
+        )
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _KEY_FILTER_METHODS
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == key
+        and not node.keywords
+        and all(_is_string_literal(argument) for argument in node.args)
+    )
+
+
+def _filtered_environ_items(node: ast.DictComp, aliases: dict[str, str]) -> ast.Call | None:
+    """Return the ``os.environ.items()`` call of ``{k: v for k, v in os.environ.items() if ...}``.
+
+    The comprehension must rebuild each kept pair unchanged and filter only on the key.
+    """
+    if len(node.generators) != 1:
+        return None
+    generator = node.generators[0]
+    items = generator.iter
+    target = generator.target
+    names = (
+        [element.id for element in target.elts if isinstance(element, ast.Name)]
+        if isinstance(target, ast.Tuple) and len(target.elts) == 2
+        else []
+    )
+    if (
+        generator.is_async
+        or not isinstance(items, ast.Call)
+        or items.args
+        or items.keywords
+        or resolve_call_name(items, aliases) != "os.environ.items"
+        or len(names) != 2
+    ):
+        return None
+    key, value = names
+    if (
+        key == value
+        or not (isinstance(node.key, ast.Name) and node.key.id == key)
+        or not (isinstance(node.value, ast.Name) and node.value.id == value)
+    ):
+        return None
+    return items if all(_is_key_filter(condition, key) for condition in generator.ifs) else None
+
+
 # In-place edits of a mapping that keep the values on the host. ``update`` and
 # ``clear`` return ``None``. The extraction methods hand a value back, so they
 # only count as edits when that value is thrown away. A value kept from the copy,
@@ -1457,6 +1527,13 @@ def _analyze_python_environment_reads(
         # Too deep for the recursive flow pass: report every full read as HIGH
         # instead of losing the whole file.
         child_process_passthroughs = set()
+    # A filtered copy passes through when the comprehension that builds it does.
+    filtered_copies: dict[int, int] = {}
+    for comprehension in ast.walk(tree):
+        if isinstance(comprehension, ast.DictComp):
+            items = _filtered_environ_items(comprehension, aliases)
+            if items is not None:
+                filtered_copies[id(items)] = id(comprehension)
     findings: list[AnalyzerFinding] = []
     emitted: set[int] = set()
     tag = [PatternCategory.DATA_EXFILTRATION.value]
@@ -1466,7 +1543,10 @@ def _analyze_python_environment_reads(
         if node_id in emitted:
             return
         emitted.add(node_id)
-        passthrough = node_id in child_process_passthroughs
+        passthrough = (
+            node_id in child_process_passthroughs
+            or filtered_copies.get(node_id) in child_process_passthroughs
+        )
         lineno = getattr(node, "lineno", 1)
         end_lineno = getattr(node, "end_lineno", None)
         matched_text = ast.get_source_segment(content, node) or "os.environ"
